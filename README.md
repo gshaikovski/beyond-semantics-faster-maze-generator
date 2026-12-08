@@ -88,6 +88,16 @@ Records whose grid shape differs from the current `--rows`/`--cols` are skipped 
 - Conflicts with `--exclude` (layout exclusion is meaningless when every instance shares the layout).
 - `searchformer` layouts are not connected: unreachable pairs are skipped, and its usual minimum path length (`>= max(rows, cols)`) is not enforced per query.
 
+## Non-deterministic A\* (`--nondeterministic`)
+
+`--nondeterministic` follows Lehnert et al. 2024 ("Beyond A\*", §3.3): A\* "breaks cost ties randomly and randomizes the order with which child nodes are expanded".
+
+- **Ties:** each expansion picks uniformly among every open node at the minimum f = g + h. The default takes the smaller g first, then heap order.
+- **Children:** each expansion creates its neighbours in a shuffled order. The default is up, right, down, left.
+- **Same mazes:** the draws come from the instance's own PRNG after its maze. So with the same arguments, the prompts (and the split membership) are identical to a run without the flag. Only the trace changes, plus the plan when there are several shortest paths.
+- **Re-creates on looped layouts:** a cell can first be created through a longer route at the same f, then created again at a lower g. Searchformer's A\* does the same. Every `close` still carries the true distance. Spanning-tree layouts (`wilson`, `dfs`, `kruskal`) have one route to each cell, so they never re-create.
+- Output stays byte-identical at any `--threads`. Conflicts with `--puzzle-file`, which always re-solves deterministically.
+
 ## Re-solving an existing file (`--puzzle-file`)
 
 `--puzzle-file <path.jsonl>` reads mazes instead of generating them: each record is re-solved

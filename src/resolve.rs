@@ -239,7 +239,7 @@ fn resolve_line(
 
     let (rows, cols) = dims(raw)?;
     let maze = parse_prompt(&text[..marker], rows, cols)?;
-    let solution = solvers::solve_maze(solver, &maze);
+    let solution = solvers::solve_maze(solver, &maze, None);
     if solution.path.is_empty() {
         return Err(format!(
             "no path from start {:?} to goal {:?}",
@@ -560,7 +560,7 @@ mod tests {
     /// A record for `map`, as the generator would have written it.
     fn record_line(map: &[&str], placement: QueryPlacement) -> String {
         let maze = maze_from(map);
-        let solution = solvers::solve_maze(SolverType::AStar, &maze);
+        let solution = solvers::solve_maze(SolverType::AStar, &maze, None);
         let result = MazeResult {
             instance_id: 7,
             maze,

@@ -70,6 +70,8 @@ struct GenSpec<'a> {
     params: &'a GeneratorParams,
     /// `--fixed-maze` layout shared by every instance; `None` = a fresh layout per instance.
     fixed: Option<&'a Maze>,
+    /// `--nondeterministic`: A* breaks f ties and orders children at random.
+    nondeterministic: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -112,6 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cols: validated.cols,
         params: &generator_params,
         fixed: None,
+        nondeterministic: validated.nondeterministic,
     };
     let fixed_layout = validated.fixed_maze.then(|| fixed_layout(spec));
     if let Some(layout) = &fixed_layout {
@@ -163,7 +166,12 @@ fn generate_one(spec: GenSpec, instance_id: u64) -> MazeResult {
             generators::generate_maze(spec.generator, &mut rng, spec.rows, spec.cols, spec.params)
         }
     };
-    let solution = solvers::solve_maze(spec.solver, &maze);
+    // A* draws from the same stream after the maze, so `--nondeterministic` leaves mazes as is.
+    let search_rng: Option<&mut dyn rand::RngCore> = match spec.nondeterministic {
+        true => Some(&mut rng),
+        false => None,
+    };
+    let solution = solvers::solve_maze(spec.solver, &maze, search_rng);
     MazeResult {
         instance_id,
         maze,
@@ -703,6 +711,7 @@ mod tests {
             cols: 5,
             params: &params,
             fixed: None,
+            nondeterministic: false,
         };
         let layout = fixed_layout(spec);
         spec.fixed = Some(&layout);

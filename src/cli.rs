@@ -73,6 +73,8 @@ pub struct Validated {
     pub query_placement: QueryPlacement,
     /// One wall layout for every instance of every split; only the query varies.
     pub fixed_maze: bool,
+    /// Non-deterministic A* (Lehnert et al. 2024): random f ties and child order.
+    pub nondeterministic: bool,
 }
 
 impl Validated {
@@ -215,13 +217,20 @@ pub struct Args {
     #[arg(long, conflicts_with = "exclude")]
     pub fixed_maze: bool,
 
+    /// Non-deterministic A* (Lehnert et al. 2024): each expansion picks uniformly among the open
+    /// nodes tied at the minimum f (not the smaller g, then heap order) and creates its children
+    /// in shuffled order. Drawn from the instance's own PRNG after its maze, so the mazes match a
+    /// run without the flag
+    #[arg(long)]
+    pub nondeterministic: bool,
+
     /// Re-solve an existing maze JSONL instead of generating one: writes
     /// <dir>/<stem>_resolved.jsonl with a fresh A* trace and optimal plan per record, every
     /// other JSON key copied verbatim
     #[arg(long, conflicts_with_all = [
         "list_params", "generator", "output", "eval", "test", "train",
         "balanced", "exclude", "params", "legacy_query_first",
-        "max_attempts", "allow_underfill", "fixed_maze", "hide_walls",
+        "max_attempts", "allow_underfill", "fixed_maze", "hide_walls", "nondeterministic",
     ])]
     pub puzzle_file: Option<String>,
 }
@@ -339,6 +348,7 @@ impl Args {
                 (false, false) => QueryPlacement::AfterWalls,
             },
             fixed_maze: self.fixed_maze,
+            nondeterministic: self.nondeterministic,
         })
     }
 
@@ -420,6 +430,7 @@ mod tests {
             legacy_query_first: false,
             hide_walls: false,
             fixed_maze: false,
+            nondeterministic: false,
             puzzle_file: None,
         }
     }

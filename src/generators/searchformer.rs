@@ -63,7 +63,7 @@ pub fn generate(
             maze.goal = (goal_x, goal_y);
             
             // Run A* to validate - we need the actual path length
-            let solution = astar::solve(&maze);
+            let solution = astar::solve(&maze, None);
             
             // Check if path exists and is long enough
             if !solution.path.is_empty() && 

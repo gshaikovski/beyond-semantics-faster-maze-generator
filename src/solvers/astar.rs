@@ -1,4 +1,6 @@
 use crate::types::{Maze, Solution, ReasoningEvent};
+use rand::seq::SliceRandom;
+use rand::{Rng, RngCore};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -31,8 +33,12 @@ fn manhattan_distance(x1: u16, y1: u16, x2: u16, y2: u16) -> u16 {
     ((x1 as i32 - x2 as i32).abs() + (y1 as i32 - y2 as i32).abs()) as u16
 }
 
-/// A* pathfinding with reasoning trace
-pub fn solve(maze: &Maze) -> Solution {
+/// A* pathfinding with reasoning trace.
+///
+/// - `rng = None`: ties on f go to the smaller g, then heap order (deterministic).
+/// - `rng = Some(_)`: non-deterministic A* (Lehnert et al. 2024): each expansion picks uniformly
+///   among every open node with the minimum f, and creates its children in shuffled order.
+pub fn solve(maze: &Maze, mut rng: Option<&mut dyn RngCore>) -> Solution {
     let mut reasoning: Vec<ReasoningEvent> = Vec::with_capacity(1000);
     let mut open_set = BinaryHeap::with_capacity(256);
     
@@ -62,16 +68,31 @@ pub fn solve(maze: &Maze) -> Solution {
     
     const DIRECTIONS: [(i16, i16); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
     
-    while let Some(current_node) = open_set.pop() {
-        let x = current_node.x;
-        let y = current_node.y;
-        let current_idx = (y as usize) * maze.cols + (x as usize);
-        
+    let idx = |n: &AStarNode| (n.y as usize) * maze.cols + (n.x as usize);
+    while let Some(mut current_node) = open_set.pop() {
         // Skip if already processed
-        if closed_set[current_idx] {
+        if closed_set[idx(&current_node)] {
             continue;
         }
-        
+
+        // Random tie-break: drain every open node at this f, expand one uniformly, put the rest
+        // back. A cell is pushed only on a strictly lower g, so no cell appears twice at one f.
+        if let Some(rng) = rng.as_deref_mut() {
+            let mut ties = vec![current_node];
+            while open_set.peek().is_some_and(|n| n.f_score == current_node.f_score) {
+                let n = open_set.pop().unwrap();
+                if !closed_set[idx(&n)] {
+                    ties.push(n);
+                }
+            }
+            current_node = ties.swap_remove(rng.gen_range(0..ties.len()));
+            open_set.extend(ties);
+        }
+
+        let x = current_node.x;
+        let y = current_node.y;
+        let current_idx = idx(&current_node);
+
         let g_score = current_node.g_score;
         let h_score = manhattan_distance(x, y, goal_x, goal_y);
         
@@ -91,7 +112,11 @@ pub fn solve(maze: &Maze) -> Solution {
         closed_set[current_idx] = true;
         
         // Explore neighbors
-        for &(dx, dy) in &DIRECTIONS {
+        let mut directions = DIRECTIONS;
+        if let Some(rng) = rng.as_deref_mut() {
+            directions.shuffle(rng);
+        }
+        for &(dx, dy) in &directions {
             let nx = x as i16 + dx;
             let ny = y as i16 + dy;
             
@@ -221,15 +246,28 @@ mod tests {
     /// The properties that make the search sound on a graph with cycles, where a cell can be
     /// reached by several paths:
     /// - no cell is expanded (`close`d) twice — the closed set actually holds;
-    /// - every `close`/`create` carries the cell's true distance from the start, so no cell is
-    ///   ever settled on a worse path than one already found;
+    /// - every `close` carries the cell's true distance from the start, so no cell is ever
+    ///   settled on a worse path than one already found;
+    /// - deterministic ties: every `create` does too, once per cell;
+    /// - random ties: a `create` may come first by a longer route at the same f, then again at a
+    ///   strictly lower g (as in Searchformer's A*), never below the true distance;
     /// - the emitted plan is a shortest path.
+    ///
+    /// Checked deterministically and under a handful of random tie-break seeds.
     fn assert_sound(maze: &Maze) {
-        let solution = solve(maze);
+        assert_sound_with(maze, None);
+        for seed in 0..8 {
+            assert_sound_with(maze, Some(&mut Xoshiro256PlusPlus::seed_from_u64(seed)));
+        }
+    }
+
+    fn assert_sound_with(maze: &Maze, rng: Option<&mut dyn RngCore>) {
+        let random = rng.is_some();
+        let solution = solve(maze, rng);
         let dist = bfs(maze, maze.start);
 
         let mut closed: HashSet<(u16, u16)> = HashSet::new();
-        let mut created: HashSet<(u16, u16)> = HashSet::new();
+        let mut created: HashMap<(u16, u16), u16> = HashMap::new();
         for event in &solution.reasoning {
             let (kind, x, y, g, h) = match *event {
                 ReasoningEvent::Close { x, y, g, h } => ("close", x, y, g, h),
@@ -237,22 +275,24 @@ mod tests {
             };
             let cell = (x as usize, y as usize);
             assert!(maze.get_cell(cell.0, cell.1), "{kind} on a wall at {cell:?}");
-            assert_eq!(
-                Some(g as usize),
-                dist.get(&cell).copied(),
-                "{kind} {cell:?} carries g={g}, true distance {:?}",
-                dist.get(&cell)
-            );
+            let true_g = dist[&cell];
+            match (kind, random) {
+                ("create", true) => assert!(g as usize >= true_g, "create {cell:?} below g*"),
+                _ => assert_eq!(g as usize, true_g, "{kind} {cell:?} carries g={g}, g*={true_g}"),
+            }
             assert_eq!(
                 h as usize,
                 cell.0.abs_diff(maze.goal.0) + cell.1.abs_diff(maze.goal.1),
                 "{kind} {cell:?} carries a wrong h"
             );
-            let first = match kind {
-                "close" => closed.insert((x, y)),
-                _ => created.insert((x, y)),
-            };
-            assert!(first, "{cell:?} {kind}d twice");
+            match kind {
+                "close" => assert!(closed.insert((x, y)), "{cell:?} closed twice"),
+                _ => match created.insert((x, y), g) {
+                    None => {}
+                    Some(_) if !random => panic!("{cell:?} created twice"),
+                    Some(prev) => assert!(g < prev, "{cell:?} re-created at g={g} after g={prev}"),
+                },
+            }
         }
 
         match dist.get(&maze.goal) {
@@ -303,7 +343,48 @@ mod tests {
     fn goal_behind_a_sealed_wall_has_no_path() {
         let maze = maze_from(&["S..#..G", "...#...", "...#..."]);
         assert_sound(&maze);
-        assert!(solve(&maze).path.is_empty());
+        assert!(solve(&maze, None).path.is_empty());
+    }
+
+    /// The search events of `maze` solved non-deterministically from `seed`.
+    fn events(maze: &Maze, seed: u64) -> Vec<ReasoningEvent> {
+        solve(maze, Some(&mut Xoshiro256PlusPlus::seed_from_u64(seed))).reasoning
+    }
+
+    #[test]
+    fn random_ties_ignore_g() {
+        // Open 3x3, S top-left, G bottom-right: every cell on a monotone route has f = 4. After two
+        // closes the frontier is one g=1 cell and two g=2 cells, all at f = 4. A heap ordered on
+        // (f, g) always takes the g=1 cell third; a uniform tie-break does so 1/3 of the time.
+        let maze = maze_from(&["S..", "...", "..G"]);
+        let g1_third = (0..1000)
+            .filter(|&seed| {
+                let mut closes = events(&maze, seed).into_iter().filter_map(|e| match e {
+                    ReasoningEvent::Close { g, .. } => Some(g),
+                    _ => None,
+                });
+                closes.nth(2) == Some(1)
+            })
+            .count();
+        // Binomial(1000, 1/3): [273, 393] is +-4 sigma.
+        assert!((273..=393).contains(&g1_third), "{g1_third}/1000 closed the g=1 cell third");
+    }
+
+    #[test]
+    fn nondeterministic_children_are_created_in_shuffled_order() {
+        // S's two children: right (1, 0) comes first in the fixed order, so should lead half the time.
+        let maze = maze_from(&["S....", ".###.", ".###.", ".###.", "....G"]);
+        let right_first = (0..1000)
+            .filter(|&seed| {
+                let first_create = events(&maze, seed).into_iter().find_map(|e| match e {
+                    ReasoningEvent::Create { x, y, .. } => Some((x, y)),
+                    _ => None,
+                });
+                first_create == Some((1, 0))
+            })
+            .count();
+        // A fair coin over 1000 seeds: [430, 570] is +-4.4 sigma.
+        assert!((430..=570).contains(&right_first), "{right_first}/1000 created right first");
     }
 
     #[test]
