@@ -1,11 +1,9 @@
 use crate::types::{Maze, Solution, ReasoningEvent};
 use rand::seq::SliceRandom;
 use rand::{Rng, RngCore};
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 
-/// A* node for priority queue
-#[derive(Copy, Clone, Eq, PartialEq)]
+/// An open node
+#[derive(Copy, Clone)]
 struct AStarNode {
     x: u16,
     y: u16,
@@ -13,17 +11,77 @@ struct AStarNode {
     f_score: u16,
 }
 
-impl Ord for AStarNode {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap based on f_score
-        other.f_score.cmp(&self.f_score)
-            .then_with(|| other.g_score.cmp(&self.g_score))
+/// Source of random tie-breaks; `None` = deterministic.
+type TieRng<'a> = Option<&'a mut dyn RngCore>;
+
+/// Searchformer's node order (`AStarState.__lt__`): smaller f first. Ties on f:
+///
+/// - deterministic: smaller (y, x), the order of its position hash `x + 100000 * y`;
+/// - random: a fresh coin flip for every comparison.
+fn less(a: &AStarNode, b: &AStarNode, rng: &mut TieRng) -> bool {
+    if a.f_score != b.f_score {
+        return a.f_score < b.f_score;
+    }
+    match rng {
+        Some(rng) => rng.gen(),
+        None => (a.y, a.x) < (b.y, b.x),
     }
 }
 
-impl PartialOrd for AStarNode {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+// Port of CPython's `heapq`, which Searchformer uses. With coin-flip comparisons the odds of each
+// tied node depend on the heap layout and on which pairs get compared, so another heap would give
+// another distribution of traces.
+
+fn sift_down(heap: &mut [AStarNode], start: usize, mut pos: usize, rng: &mut TieRng) {
+    let item = heap[pos];
+    while pos > start {
+        let parent = (pos - 1) / 2;
+        if !less(&item, &heap[parent], rng) {
+            break;
+        }
+        heap[pos] = heap[parent];
+        pos = parent;
+    }
+    heap[pos] = item;
+}
+
+fn sift_up(heap: &mut [AStarNode], start: usize, rng: &mut TieRng) {
+    let item = heap[start];
+    let mut pos = start;
+    let mut child = 2 * pos + 1;
+    while child < heap.len() {
+        if child + 1 < heap.len() && !less(&heap[child], &heap[child + 1], rng) {
+            child += 1;
+        }
+        heap[pos] = heap[child];
+        pos = child;
+        child = 2 * pos + 1;
+    }
+    heap[pos] = item;
+    sift_down(heap, start, pos, rng);
+}
+
+fn heap_push(heap: &mut Vec<AStarNode>, node: AStarNode, rng: &mut TieRng) {
+    heap.push(node);
+    let last = heap.len() - 1;
+    sift_down(heap, 0, last, rng);
+}
+
+fn heap_pop(heap: &mut Vec<AStarNode>, rng: &mut TieRng) -> Option<AStarNode> {
+    let last = heap.pop()?;
+    if heap.is_empty() {
+        return Some(last);
+    }
+    let top = std::mem::replace(&mut heap[0], last);
+    sift_up(heap, 0, rng);
+    Some(top)
+}
+
+/// Drop the open node at (x, y) and re-heapify: `list.remove` + `heapify`.
+fn heap_remove(heap: &mut Vec<AStarNode>, x: u16, y: u16, rng: &mut TieRng) {
+    heap.retain(|n| (n.x, n.y) != (x, y));
+    for pos in (0..heap.len() / 2).rev() {
+        sift_up(heap, pos, rng);
     }
 }
 
@@ -35,12 +93,14 @@ fn manhattan_distance(x1: u16, y1: u16, x2: u16, y2: u16) -> u16 {
 
 /// A* pathfinding with reasoning trace.
 ///
-/// - `rng = None`: ties on f go to the smaller g, then heap order (deterministic).
-/// - `rng = Some(_)`: non-deterministic A* (Lehnert et al. 2024): each expansion picks uniformly
-///   among every open node with the minimum f, and creates its children in shuffled order.
+/// Expands nodes and creates children in the same order as Searchformer's `astar.py` (Lehnert et
+/// al. 2024), see `less`. The one difference: no leading `create` for the start cell.
+///
+/// - `rng = None`: deterministic; children in the order y+1, y-1, x-1, x+1.
+/// - `rng = Some(_)`: non-deterministic; children in shuffled order.
 pub fn solve(maze: &Maze, mut rng: Option<&mut dyn RngCore>) -> Solution {
     let mut reasoning: Vec<ReasoningEvent> = Vec::with_capacity(1000);
-    let mut open_set = BinaryHeap::with_capacity(256);
+    let mut open_set: Vec<AStarNode> = Vec::with_capacity(256);
     
     // Use flat arrays for better cache locality
     let total_cells = maze.rows * maze.cols;
@@ -66,32 +126,12 @@ pub fn solve(maze: &Maze, mut rng: Option<&mut dyn RngCore>) -> Solution {
         f_score: start_h,
     });
     
-    const DIRECTIONS: [(i16, i16); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+    const DIRECTIONS: [(i16, i16); 4] = [(0, 1), (0, -1), (-1, 0), (1, 0)];
     
-    let idx = |n: &AStarNode| (n.y as usize) * maze.cols + (n.x as usize);
-    while let Some(mut current_node) = open_set.pop() {
-        // Skip if already processed
-        if closed_set[idx(&current_node)] {
-            continue;
-        }
-
-        // Random tie-break: drain every open node at this f, expand one uniformly, put the rest
-        // back. A cell is pushed only on a strictly lower g, so no cell appears twice at one f.
-        if let Some(rng) = rng.as_deref_mut() {
-            let mut ties = vec![current_node];
-            while open_set.peek().is_some_and(|n| n.f_score == current_node.f_score) {
-                let n = open_set.pop().unwrap();
-                if !closed_set[idx(&n)] {
-                    ties.push(n);
-                }
-            }
-            current_node = ties.swap_remove(rng.gen_range(0..ties.len()));
-            open_set.extend(ties);
-        }
-
+    while let Some(current_node) = heap_pop(&mut open_set, &mut rng) {
         let x = current_node.x;
         let y = current_node.y;
-        let current_idx = idx(&current_node);
+        let current_idx = (y as usize) * maze.cols + (x as usize);
 
         let g_score = current_node.g_score;
         let h_score = manhattan_distance(x, y, goal_x, goal_y);
@@ -138,6 +178,10 @@ pub fn solve(maze: &Maze, mut rng: Option<&mut dyn RngCore>) -> Solution {
             
             // Update if this is a better path
             if tentative_g < g_scores[neighbor_idx] {
+                // Already open through a longer route: replace that node
+                if g_scores[neighbor_idx] != u16::MAX {
+                    heap_remove(&mut open_set, nx, ny, &mut rng);
+                }
                 came_from[neighbor_idx] = current_idx as u32;
                 g_scores[neighbor_idx] = tentative_g;
                 
@@ -152,12 +196,8 @@ pub fn solve(maze: &Maze, mut rng: Option<&mut dyn RngCore>) -> Solution {
                     h 
                 });
                 
-                open_set.push(AStarNode {
-                    x: nx,
-                    y: ny,
-                    g_score: tentative_g,
-                    f_score: f,
-                });
+                let node = AStarNode { x: nx, y: ny, g_score: tentative_g, f_score: f };
+                heap_push(&mut open_set, node, &mut rng);
             }
         }
     }
@@ -248,9 +288,8 @@ mod tests {
     /// - no cell is expanded (`close`d) twice — the closed set actually holds;
     /// - every `close` carries the cell's true distance from the start, so no cell is ever
     ///   settled on a worse path than one already found;
-    /// - deterministic ties: every `create` does too, once per cell;
-    /// - random ties: a `create` may come first by a longer route at the same f, then again at a
-    ///   strictly lower g (as in Searchformer's A*), never below the true distance;
+    /// - a `create` may come first by a longer route, then again at a strictly lower g (as in
+    ///   Searchformer's A*), never below the true distance;
     /// - the emitted plan is a shortest path.
     ///
     /// Checked deterministically and under a handful of random tie-break seeds.
@@ -262,7 +301,6 @@ mod tests {
     }
 
     fn assert_sound_with(maze: &Maze, rng: Option<&mut dyn RngCore>) {
-        let random = rng.is_some();
         let solution = solve(maze, rng);
         let dist = bfs(maze, maze.start);
 
@@ -276,8 +314,8 @@ mod tests {
             let cell = (x as usize, y as usize);
             assert!(maze.get_cell(cell.0, cell.1), "{kind} on a wall at {cell:?}");
             let true_g = dist[&cell];
-            match (kind, random) {
-                ("create", true) => assert!(g as usize >= true_g, "create {cell:?} below g*"),
+            match kind {
+                "create" => assert!(g as usize >= true_g, "create {cell:?} below g*"),
                 _ => assert_eq!(g as usize, true_g, "{kind} {cell:?} carries g={g}, g*={true_g}"),
             }
             assert_eq!(
@@ -289,7 +327,6 @@ mod tests {
                 "close" => assert!(closed.insert((x, y)), "{cell:?} closed twice"),
                 _ => match created.insert((x, y), g) {
                     None => {}
-                    Some(_) if !random => panic!("{cell:?} created twice"),
                     Some(prev) => assert!(g < prev, "{cell:?} re-created at g={g} after g={prev}"),
                 },
             }
@@ -352,12 +389,35 @@ mod tests {
     }
 
     #[test]
-    fn random_ties_ignore_g() {
-        // Open 3x3, S top-left, G bottom-right: every cell on a monotone route has f = 4. After two
-        // closes the frontier is one g=1 cell and two g=2 cells, all at f = 4. A heap ordered on
-        // (f, g) always takes the g=1 cell third; a uniform tie-break does so 1/3 of the time.
+    fn deterministic_search_matches_searchformer() {
+        // Trace printed by Searchformer's `astar.py` for this map, minus its leading
+        // `create 0 2 c0`. The ring makes (2, 2) open at g=4 first, then again at g=2.
+        let maze = maze_from(&[".###.", "...#G", "S...."]);
+        let trace: Vec<String> = solve(&maze, None)
+            .reasoning
+            .iter()
+            .map(|e| match *e {
+                ReasoningEvent::Close { x, y, g, .. } => format!("close {x} {y} c{g}"),
+                ReasoningEvent::Create { x, y, g, .. } => format!("create {x} {y} c{g}"),
+            })
+            .collect();
+        assert_eq!(
+            trace.join(" "),
+            "close 0 2 c0 create 0 1 c1 create 1 2 c1 close 0 1 c1 create 0 0 c2 create 1 1 c2 \
+             close 1 1 c2 create 2 1 c3 close 2 1 c3 create 2 2 c4 close 1 2 c1 create 2 2 c2 \
+             close 2 2 c2 create 3 2 c3 close 3 2 c3 create 4 2 c4 close 4 2 c4 create 4 1 c5 \
+             close 4 1 c5"
+        );
+        assert_sound(&maze);
+    }
+
+    #[test]
+    fn random_ties_have_searchformer_odds() {
+        // Open 3x3: after two closes the frontier is one g=1 cell and two g=2 cells, all at f = 4.
+        // Enumerating every coin flip of Searchformer's `astar.py` closes the g=1 cell third with
+        // probability 1/4. A uniform pick would give 1/3, and preferring the smaller g would give 1.
         let maze = maze_from(&["S..", "...", "..G"]);
-        let g1_third = (0..1000)
+        let g1_third = (0..4000)
             .filter(|&seed| {
                 let mut closes = events(&maze, seed).into_iter().filter_map(|e| match e {
                     ReasoningEvent::Close { g, .. } => Some(g),
@@ -366,8 +426,8 @@ mod tests {
                 closes.nth(2) == Some(1)
             })
             .count();
-        // Binomial(1000, 1/3): [273, 393] is +-4 sigma.
-        assert!((273..=393).contains(&g1_third), "{g1_third}/1000 closed the g=1 cell third");
+        // Binomial(4000, 1/4): [890, 1110] is +-4 sigma.
+        assert!((890..=1110).contains(&g1_third), "{g1_third}/4000 closed the g=1 cell third");
     }
 
     #[test]
