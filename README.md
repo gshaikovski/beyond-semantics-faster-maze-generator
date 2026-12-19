@@ -88,14 +88,20 @@ Records whose grid shape differs from the current `--rows`/`--cols` are skipped 
 - Conflicts with `--exclude` (layout exclusion is meaningless when every instance shares the layout).
 - `searchformer` layouts are not connected: unreachable pairs are skipped, and its usual minimum path length (`>= max(rows, cols)`) is not enforced per query.
 
-## Non-deterministic A\* (`--nondeterministic`)
+## A\* search order (`--nondeterministic`)
 
-`--nondeterministic` follows Lehnert et al. 2024 ("Beyond A\*", §3.3): A\* "breaks cost ties randomly and randomizes the order with which child nodes are expanded".
+The search follows the A\* published with Lehnert et al. 2024 ("Beyond A\*", [`searchformer/astar.py`](https://github.com/facebookresearch/searchformer/blob/main/searchformer/astar.py)), in both modes:
 
-- **Ties:** each expansion picks uniformly among every open node at the minimum f = g + h. The default takes the smaller g first, then heap order.
-- **Children:** each expansion creates its neighbours in a shuffled order. The default is up, right, down, left.
+| | Default (deterministic) | `--nondeterministic` |
+|---|---|---|
+| Ties on f = g + h | Smaller y, then smaller x | A coin flip for every comparison inside the heap |
+| Order children are created | y+1, y-1, x-1, x+1 | Shuffled |
+
+- **Random ties are not uniform:** the odds of each tied node depend on the heap layout, so the heap is a port of Python's `heapq`, which Searchformer uses.
+- **One difference in the trace:** Searchformer starts with a `create` for the start cell; this tool does not.
+- **Datasets built at da694f1 or earlier use other rules:** smaller g first, then heap order (default), or a uniform pick (`--nondeterministic`). Build that commit to reproduce or re-solve them.
 - **Same mazes:** the draws come from the instance's own PRNG after its maze. So with the same arguments, the prompts (and the split membership) are identical to a run without the flag. Only the trace changes, plus the plan when there are several shortest paths.
-- **Re-creates on looped layouts:** a cell can first be created through a longer route at the same f, then created again at a lower g. Searchformer's A\* does the same. Every `close` still carries the true distance. Spanning-tree layouts (`wilson`, `dfs`, `kruskal`) have one route to each cell, so they never re-create.
+- **Re-creates on looped layouts:** a cell can first be created through a longer route, then created again at a lower g. This happens in both modes. Every `close` still carries the true distance. Spanning-tree layouts (`wilson`, `dfs`, `kruskal`) have one route to each cell, so they never re-create.
 - Output stays byte-identical at any `--threads`. Conflicts with `--puzzle-file`, which always re-solves deterministically.
 
 ## Re-solving an existing file (`--puzzle-file`)
@@ -125,7 +131,8 @@ Resolved 740 records into …/test_looped_resolved.jsonl in 0.01s
 ```
 
 Because A\* is deterministic, re-solving an unmodified file is a no-op: the output is
-byte-identical to the input, and the summary says so.
+byte-identical to the input, and the summary says so. This holds only for files written with the
+current search order (see above); older files get new traces.
 
 Worth knowing:
 

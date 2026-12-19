@@ -609,8 +609,8 @@ mod tests {
             out,
             concat!(
                 r#"{"rows":3,"cols":3,"removed":[5,10],"zz":{"a":1},"#,
-                r#""text":"query start 0 0 goal 2 0 reasoning close 0 0 c0 c2 create 1 0 c1 c1 "#,
-                r#"create 0 1 c1 c3 close 1 0 c1 c1 create 2 0 c2 c0 create 1 1 c2 c2 "#,
+                r#""text":"query start 0 0 goal 2 0 reasoning close 0 0 c0 c2 create 0 1 c1 c3 "#,
+                r#"create 1 0 c1 c1 close 1 0 c1 c1 create 1 1 c2 c2 create 2 0 c2 c0 "#,
                 r#"close 2 0 c2 c0 solution plan 0 0 plan 1 0 plan 2 0 end","#,
                 r#""idx":7}"#,
                 "\n"

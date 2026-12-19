@@ -217,10 +217,9 @@ pub struct Args {
     #[arg(long, conflicts_with = "exclude")]
     pub fixed_maze: bool,
 
-    /// Non-deterministic A* (Lehnert et al. 2024): each expansion picks uniformly among the open
-    /// nodes tied at the minimum f (not the smaller g, then heap order) and creates its children
-    /// in shuffled order. Drawn from the instance's own PRNG after its maze, so the mazes match a
-    /// run without the flag
+    /// Non-deterministic A* (Lehnert et al. 2024): ties on f are broken by coin flips, as in
+    /// Searchformer's code (not by cell position), and children are created in shuffled order.
+    /// Drawn from the instance's own PRNG after its maze, so the mazes match a run without the flag
     #[arg(long)]
     pub nondeterministic: bool,
 
